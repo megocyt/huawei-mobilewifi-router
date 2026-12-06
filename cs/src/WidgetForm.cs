@@ -1103,14 +1103,13 @@ namespace HwWidget
             {
                 if (!h.active && list.Count > 8) continue;
                 if (shown >= 15) { sb.AppendLine("..."); break; }
+                // 每台设备单行显示：状态 名称 IP MAC 品牌 频段，不换行
                 sb.Append(h.active ? "● " : "○ ").Append(string.IsNullOrEmpty(h.name) ? "-" : h.name);
                 if (!string.IsNullOrEmpty(h.ip)) sb.Append("  ").Append(h.ip);
+                if (!string.IsNullOrEmpty(h.mac)) sb.Append("  ").Append(h.mac);
+                if (!string.IsNullOrEmpty(h.brand)) sb.Append("  ").Append(h.brand);
+                if (!string.IsNullOrEmpty(h.band)) sb.Append("  ").Append(h.band);
                 sb.AppendLine();
-                var meta = new StringBuilder("   ");
-                if (!string.IsNullOrEmpty(h.mac)) meta.Append(h.mac);
-                if (!string.IsNullOrEmpty(h.brand)) meta.Append("  ").Append(h.brand);
-                if (!string.IsNullOrEmpty(h.band)) meta.Append("  ").Append(h.band);
-                sb.AppendLine(meta.ToString());
                 shown++;
             }
             return sb.ToString().TrimEnd();

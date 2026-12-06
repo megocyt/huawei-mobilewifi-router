@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
 using System.Globalization;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
@@ -82,7 +83,8 @@ namespace HwWidget
             MaximizeBox = false;
             MinimizeBox = false;
             BackColor = Parse(cfg.bg);
-            DoubleBuffered = true;
+            // 不再设 DoubleBuffered：分层窗口的可见内容完全由 UpdateLayeredWindow 推送的 bitmap
+            // 确定，标准 DC 双缓冲不会参与合成；强行开启还会让 WinForms 创建内存 DC，与每像素 alpha 无关。
             KeyPreview = false;
             BuildFonts();
             try { using (var tmp = TrayIcon.MakeFor(64)) logoImg = tmp.ToBitmap(); } catch { logoImg = null; }
@@ -272,8 +274,10 @@ namespace HwWidget
             foreach (Font f in new[] { fTitle, fLabel, fValue, fMono }) if (f != null) f.Dispose();
             BuildFonts();
             TopMost = cfg.topmost;
-            Opacity = Math.Max(0.25, Math.Min(1.0, cfg.alpha));
-            // 悬浮窗始终无边框：样式切换经由 Region 自绘圆角，保留 FixedDialog 会带出 WS_BORDER 导致白边
+            // Opacity 不再写入：整窗 alpha 由 UpdateLayeredWindow 的 BLENDFUNCTION.SourceConstantAlpha
+            // 统一提供；若同时写 Form.Opacity 会让 WinForms 内部转走 SetLayeredWindowAttributes 通道，
+            // 与 UpdateLayeredWindow 互斥从而破坏每像素 alpha（边缘重新变硬）。
+            // 悬浮窗始终无边框：样式切换由每像素 alpha 圆角实现，保留 FixedDialog 会带出 WS_BORDER 导致白边
             FormBorderStyle = FormBorderStyle.None;
             BackColor = Parse(cfg.bg);
             ApplyClickThrough();
@@ -285,32 +289,57 @@ namespace HwWidget
         const int GWL_EXSTYLE = -20;
         const int WS_EX_TRANSPARENT = 0x00000020;
         const int WS_EX_LAYERED = 0x00080000;
-        const uint LWA_ALPHA = 0x2;
         [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll")] static extern int SetWindowLong(IntPtr hWnd, int nIndex, int dwNewLong);
-        [DllImport("user32.dll")] static extern bool SetLayeredWindowAttributes(IntPtr hwnd, uint crKey, byte bAlpha, uint dwFlags);
         [DllImport("dwmapi.dll")] static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int val, int size);
 
         [StructLayout(LayoutKind.Sequential)]
         struct MARGINS { public int cxLeftWidth, cxRightWidth, cyTopHeight, cyBottomHeight; }
         [DllImport("dwmapi.dll")] static extern int DwmExtendFrameIntoClientArea(IntPtr hwnd, ref MARGINS margins);
 
+        // ---- 分层窗口 + 每像素 alpha 相关 P/Invoke：替代 GDI Region 位掩码裁剪，
+        // 圆角边缘由 alpha 通道平滑过渡，Win10 浅色背景下不再出现锯齿。
+        [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr hWnd);
+        [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr hWnd, IntPtr hDC);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr hDC);
+        [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr hDC);
+        [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr hDC, IntPtr hObject);
+        [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr hObject);
+        [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr hdc, ref BITMAPINFO bmi, uint iUsage, out IntPtr ppvBits, IntPtr hSection, uint dwOffset);
+        [DllImport("user32.dll", SetLastError = true)] static extern bool UpdateLayeredWindow(IntPtr hwnd, IntPtr hdcDst, ref POINT pptDst, ref SIZE psize, IntPtr hdcSrc, ref POINT pptSrc, uint crKey, ref BLENDFUNCTION pblend, uint dwFlags);
+
+        [StructLayout(LayoutKind.Sequential)] struct POINT { public int X; public int Y; }
+        [StructLayout(LayoutKind.Sequential)] struct SIZE { public int cx; public int cy; }
+        [StructLayout(LayoutKind.Sequential)] struct BLENDFUNCTION { public byte BlendOp; public byte BlendFlags; public byte SourceConstantAlpha; public byte AlphaFormat; }
+        [StructLayout(LayoutKind.Sequential)]
+        struct BITMAPINFOHEADER
+        {
+            public uint biSize; public int biWidth; public int biHeight;
+            public ushort biPlanes; public ushort biBitCount; public uint biCompression;
+            public uint biSizeImage; public int biXPelsPerMeter; public int biYPelsPerMeter;
+            public uint biClrUsed; public uint biClrImportant;
+        }
+        [StructLayout(LayoutKind.Sequential)] struct BITMAPINFO { public BITMAPINFOHEADER bmiHeader; }
+        const uint ULW_ALPHA = 0x00000002;
+        const byte AC_SRC_OVER = 0x00;
+        const byte AC_SRC_ALPHA = 0x01;
+
         void ApplyClickThrough()
         {
             if (!IsHandleCreated) return;
             int ex = GetWindowLong(Handle, GWL_EXSTYLE);
+            // 分层窗口由 UpdateLayeredWindow 提供每像素 alpha；这里只切换 WS_EX_TRANSPARENT 位
+            // 来控制鼠标是否穿透。整个窗口始终 WS_EX_LAYERED（见 CreateParams），不再调用
+            // SetLayeredWindowAttributes——它与 UpdateLayeredWindow 互斥，同用会退回整窗 alpha 模式
+            // 从而重新引入 Region 式硬边。
             if (cfg.clickThrough)
             {
-                if ((ex & (WS_EX_LAYERED | WS_EX_TRANSPARENT)) != (WS_EX_LAYERED | WS_EX_TRANSPARENT))
+                if ((ex & WS_EX_TRANSPARENT) == 0)
                     SetWindowLong(Handle, GWL_EXSTYLE, ex | WS_EX_LAYERED | WS_EX_TRANSPARENT);
-                // 直接按当前透明度设置分层属性，保证加 layered 后窗口仍可见（不依赖 WinForms 的 Opacity 缓存）
-                byte a = (byte)(Math.Max(0.25, Math.Min(1.0, cfg.alpha)) * 255);
-                SetLayeredWindowAttributes(Handle, 0, a, LWA_ALPHA);
             }
             else if ((ex & WS_EX_TRANSPARENT) != 0)
             {
                 SetWindowLong(Handle, GWL_EXSTYLE, ex & ~WS_EX_TRANSPARENT);
-                Opacity = Math.Max(0.25, Math.Min(1.0, cfg.alpha));   // 交回 WinForms 管理透明度
             }
         }
 
@@ -334,10 +363,6 @@ namespace HwWidget
                 // 注意：之前误写为 2，那是"接近纯黑"的 COLORREF，并未真正禁用边框。
                 int border = unchecked((int)0xFFFFFFFE);   // DWMWA_COLOR_NONE
                 DwmSetWindowAttribute(Handle, 34, ref border, sizeof(int));  // DWMWA_BORDER_COLOR
-                // 将 DWM 帧完全扩展至客户区（margins 全 -1），使 DWM 不再在窗口边缘绘制独立边框，
-                // 与 BORDER_COLOR=NONE 双保险：前者消除 DWM 合成阶段的边框绘制，后者禁止描边颜色叠加。
-                var m = new MARGINS { cxLeftWidth = -1, cxRightWidth = -1, cyTopHeight = -1, cyBottomHeight = -1 };
-                DwmExtendFrameIntoClientArea(Handle, ref m);
             }
             catch { }   // dwmapi 调用失败不影响功能（Win10 以下属性不存在）
         }
@@ -353,13 +378,16 @@ namespace HwWidget
         protected override void OnLocationChanged(EventArgs e) { base.OnLocationChanged(e); ApplyDwmFrame(); }
 
         /// <summary>句柄创建前即声明为工具窗口（WS_EX_TOOLWINDOW）：系统对工具窗口绘制更少的装饰，
-        /// 从源头降低 DWM 沿边缘补画 1px 亮边的概率；与 ShowInTaskbar=false 效果一致、互为加固。</summary>
+        /// 从源头降低 DWM 沿边缘补画 1px 亮边的概率；与 ShowInTaskbar=false 效果一致、互为加固。
+        /// 同时开启 WS_EX_LAYERED：由 UpdateLayeredWindow 提供每像素 alpha，圆角边缘为平滑
+        /// 渐变而非 Region 二值裁切，Win10 浅色桌面下不再出现锯齿。</summary>
         protected override CreateParams CreateParams
         {
             get
             {
                 var cp = base.CreateParams;
                 cp.ExStyle |= 0x00000080;              // WS_EX_TOOLWINDOW：工具窗口，系统绘制更少装饰
+                cp.ExStyle |= 0x00080000;              // WS_EX_LAYERED：启用每像素 alpha 分层渲染
                 cp.Style  &= ~(0x00800000 | 0x00400000); // 移除 WS_BORDER | WS_DLGFRAME，从 Win32 样式层消除边框
                 return cp;
             }
@@ -591,11 +619,10 @@ namespace HwWidget
             if (ClientSize.Height != h || ClientSize.Width != W)
             {
                 ClientSize = new Size(W, h);
-                using (var p = Round(new Rectangle(0, 0, W, h), Rad))
-                {
-                    if (Region != null) Region.Dispose();
-                    Region = new Region(p);
-                }
+                // 不再设 Region：分层窗口边缘的圆角由 PushLayeredBitmap 中写入的 per-pixel alpha
+                // 自然提供（背景 FillPath 为预乘 alpha，边缘外像素 A=0，系统会同时完成可视
+                // 遮罩与鼠标命中测试）。保留旧的 Region 二值遮罩会与预乘 alpha 叠加，反而重新产生锈齿。
+                if (Region != null) { Region.Dispose(); Region = null; }
             }
             Invalidate();
             if (hostsPopup != null && hostsPopup.Visible) RefreshHostsTip();
@@ -608,11 +635,8 @@ namespace HwWidget
             if (ClientSize.Height != MiniH || ClientSize.Width != MiniW)
             {
                 ClientSize = new Size(MiniW, MiniH);
-                using (var p = Round(new Rectangle(0, 0, MiniW, MiniH), 5))
-                {
-                    if (Region != null) Region.Dispose();
-                    Region = new Region(p);
-                }
+                // 同上：不再使用 Region，圆角由 UpdateLayeredWindow 的 per-pixel alpha 提供。
+                if (Region != null) { Region.Dispose(); Region = null; }
                 KeepOnScreen();
             }
         }
@@ -631,25 +655,139 @@ namespace HwWidget
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            if (Mini) { PaintMini(e.Graphics); return; }
-            Graphics g = e.Graphics;
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            Rectangle rc = new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1);
-            Color bg = Parse(cfg.bg);
-            Color bgLo = Blend(bg, Color.White, 0.055f);
-            using (var br = new LinearGradientBrush(new Rectangle(0, 0, ClientSize.Width, ClientSize.Height),
-                                                    bgLo, bg, 90f))
-                g.FillRectangle(br, ClientRectangle);
+            // 分层窗口：所有可见内容通过 UpdateLayeredWindow 推送，标准 DC 不可见。
+            PaintLayered();
+        }
 
+        /// <summary>创建内存位图，填充抗锯齿圆角背景，绘制内容，推送到屏幕。
+        /// 圆角边缘为 alpha 渐变（非 Region 二值裁切），Win10 浅色背景下无锯齿。</summary>
+        void PaintLayered()
+        {
+            if (!IsHandleCreated) return;
+            int w = ClientSize.Width, h = ClientSize.Height;
+            if (w <= 0 || h <= 0) return;
+            try
+            {
+                using (var bmp = new Bitmap(w, h, PixelFormat.Format32bppArgb))
+                {
+                    using (var g = Graphics.FromImage(bmp))
+                    {
+                        g.SmoothingMode = SmoothingMode.HighQuality;
+                        g.CompositingQuality = CompositingQuality.HighQuality;
+                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                        g.PixelOffsetMode = PixelOffsetMode.HighQuality;
+                        g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
+                        g.Clear(Color.Transparent);
+
+                        // 填充抗锯齿圆角矩形背景（替代旧 Region 裁剪 + FillRectangle）
+                        int rad = Mini ? 5 : Rad;
+                        Color bg = Parse(cfg.bg);
+                        Color bgLo = Blend(bg, Color.White, 0.055f);
+                        Rectangle rectFull = new Rectangle(0, 0, w, h);
+                        using (var path = Round(rectFull, rad))
+                        using (var br = new LinearGradientBrush(rectFull, bgLo, bg, 90f))
+                            g.FillPath(br, path);
+
+                        if (Mini)
+                            PaintMiniContent(g, w, h, bg);
+                        else
+                            PaintFullContent(g, w, h, bg);
+                    }
+                    PushLayeredBitmap(bmp);
+                }
+            }
+            catch { }
+        }
+
+        /// <summary>将 32bpp ARGB 位图转换为预乘 alpha 并通过 UpdateLayeredWindow 推送到屏幕。</summary>
+        void PushLayeredBitmap(Bitmap bmp)
+        {
+            int w = bmp.Width, h = bmp.Height;
+            BitmapData bd;
+            try { bd = bmp.LockBits(new Rectangle(0, 0, w, h), ImageLockMode.ReadOnly, PixelFormat.Format32bppArgb); }
+            catch { return; }
+            try
+            {
+                int srcStride = bd.Stride;
+                int bufLen = srcStride * h;
+                byte[] src = new byte[bufLen];
+                Marshal.Copy(bd.Scan0, src, 0, bufLen);
+
+                // 转预乘 alpha（UpdateLayeredWindow + AC_SRC_ALPHA 要求预乘）
+                int dstLen = w * h * 4;
+                byte[] dst = new byte[dstLen];
+                for (int y = 0; y < h; y++)
+                {
+                    int rowSrc = y * srcStride;
+                    int rowDst = y * w * 4;
+                    for (int x = 0; x < w; x++)
+                    {
+                        int si = rowSrc + x * 4;
+                        int di = rowDst + x * 4;
+                        byte b = src[si], gr = src[si + 1], r = src[si + 2], a = src[si + 3];
+                        if (a == 0) { dst[di] = 0; dst[di + 1] = 0; dst[di + 2] = 0; dst[di + 3] = 0; }
+                        else if (a == 255) { dst[di] = b; dst[di + 1] = gr; dst[di + 2] = r; dst[di + 3] = 255; }
+                        else
+                        {
+                            dst[di]     = (byte)((b * a + 127) / 255);
+                            dst[di + 1] = (byte)((gr * a + 127) / 255);
+                            dst[di + 2] = (byte)((r * a + 127) / 255);
+                            dst[di + 3] = a;
+                        }
+                    }
+                }
+
+                IntPtr screenDC = GetDC(IntPtr.Zero);
+                IntPtr memDC = CreateCompatibleDC(screenDC);
+                try
+                {
+                    BITMAPINFO bmi = new BITMAPINFO();
+                    bmi.bmiHeader.biSize = (uint)Marshal.SizeOf(typeof(BITMAPINFOHEADER));
+                    bmi.bmiHeader.biWidth = w;
+                    bmi.bmiHeader.biHeight = -h;  // top-down
+                    bmi.bmiHeader.biPlanes = 1;
+                    bmi.bmiHeader.biBitCount = 32;
+                    bmi.bmiHeader.biCompression = 0;
+
+                    IntPtr bitsPtr;
+                    IntPtr hBitmap = CreateDIBSection(memDC, ref bmi, 0, out bitsPtr, IntPtr.Zero, 0);
+                    if (hBitmap == IntPtr.Zero || bitsPtr == IntPtr.Zero) return;
+                    try
+                    {
+                        Marshal.Copy(dst, 0, bitsPtr, dstLen);
+                        IntPtr oldBmp = SelectObject(memDC, hBitmap);
+                        try
+                        {
+                            POINT ptDst = new POINT { X = Location.X, Y = Location.Y };
+                            POINT ptSrc = new POINT { X = 0, Y = 0 };
+                            SIZE sz = new SIZE { cx = w, cy = h };
+                            byte ga = (byte)(Math.Max(0.25, Math.Min(1.0, cfg.alpha)) * 255);
+                            BLENDFUNCTION bf = new BLENDFUNCTION();
+                            bf.BlendOp = AC_SRC_OVER;
+                            bf.BlendFlags = 0;
+                            bf.SourceConstantAlpha = ga;
+                            bf.AlphaFormat = AC_SRC_ALPHA;
+                            UpdateLayeredWindow(Handle, screenDC, ref ptDst, ref sz, memDC, ref ptSrc, 0, ref bf, ULW_ALPHA);
+                        }
+                        finally { SelectObject(memDC, oldBmp); }
+                    }
+                    finally { DeleteObject(hBitmap); }
+                }
+                finally { DeleteDC(memDC); ReleaseDC(IntPtr.Zero, screenDC); }
+            }
+            finally { bmp.UnlockBits(bd); }
+        }
+
+        // ---------------------------------------------------------------- 完整卡片内容绘制
+        void PaintFullContent(Graphics g, int w, int h, Color bg)
+        {
+            Rectangle rc = new Rectangle(0, 0, w - 1, h - 1);
             Color accent = Col("accent");
             Color line = Blend(bg, Color.White, 0.14f);
-            // 不再绘制顶部主色光带与整圈描边（用户不想要顶部那条线）；圆角由 Region 裁剪保证
             if (cfg.clickThrough && cfg.clickThroughBorder)
             {
-                // 穿透模式虚线描边（设置可关）：语言无关地提示当前窗口对鼠标“惰性可穿透”
                 using (var p = Round(new Rectangle(rc.X + 2, rc.Y + 2, rc.Width - 4, rc.Height - 4), Rad))
-                using (var pen = new Pen(Blend(bg, Color.White, 0.22f), 2))   // 贴近背景的微提亮灰，低调提示不抢眼
+                using (var pen = new Pen(Blend(bg, Color.White, 0.22f), 2))
                 {
                     pen.DashStyle = DashStyle.Dash;
                     g.DrawPath(pen, p);
@@ -662,36 +800,31 @@ namespace HwWidget
                 y = Pad - 2;
                 bool alive = snap != null && string.IsNullOrEmpty(err);
                 Color dot = alive ? accent : Col("bad");
-                // 左侧 logo：64px 帧缩到 20x20，高 DPI 不糊；右下角叠上状态小圆点
                 int logoSize = 20;
                 int textX = Pad;
                 if (logoImg != null)
                 {
-                    var old = g.InterpolationMode;
-                    g.InterpolationMode = InterpolationMode.HighQualityBicubic;
                     g.DrawImage(logoImg, Pad - 2, y, logoSize, logoSize);
-                    g.InterpolationMode = old;
                     textX = Pad + logoSize + 2;
                 }
                 using (var halo = new SolidBrush(Blend(bg, dot, 0.35f)))
                     g.FillEllipse(halo, textX - 8, y + logoSize - 8, 9, 9);
                 using (var b = new SolidBrush(dot))
                     g.FillEllipse(b, textX - 6, y + logoSize - 6, 5, 5);
-                string title = hint.Length > 0 ? hint : "HUAWEI WiFi · " + cfg.host;
+                string title = hint.Length > 0 ? hint : "HUAWEI WiFi \u00b7 " + cfg.host;
                 TextRenderer.DrawText(g, title, fValue, new Point(textX + 2, y),
                     Blend(Color.Gray, Parse(cfg.fg), 0.55f), TextFormatFlags.NoPrefix);
-                // 右侧网络制式徽章
                 string badge = snap == null ? "-" : snap.net;
                 Size bs = TextRenderer.MeasureText(badge, fTitle);
-                var br = new Rectangle(rc.Right - Pad - bs.Width - 14, y, bs.Width + 14, bs.Height + 6);
-                using (var p = Round(br, 4))
+                var br2 = new Rectangle(rc.Right - Pad - bs.Width - 14, y, bs.Width + 14, bs.Height + 6);
+                using (var p = Round(br2, 4))
                 using (var pen = new Pen(Blend(bg, accent, 0.6f), 1))
                 {
                     g.DrawPath(pen, p);
                     using (var b = new SolidBrush(Blend(bg, accent, 0.12f))) g.FillPath(b, p);
                 }
                 TextRenderer.DrawText(g, badge, fTitle,
-                    new Point(br.X + 7, br.Y + 3), accent, TextFormatFlags.NoPrefix);
+                    new Point(br2.X + 7, br2.Y + 3), accent, TextFormatFlags.NoPrefix);
                 y += fValue.Height + 12;
                 using (var pen = new Pen(line, 1)) g.DrawLine(pen, Pad, y, rc.Right - Pad, y);
                 y += 8;
@@ -703,17 +836,10 @@ namespace HwWidget
                 DrawRow(g, r, ref y, rc);
         }
 
-        // ---------------------------------------------------------------- 迷你监控条绘制
-        /// <summary>迷你样式：固定尺寸单行监控条——↑ 上行速率（告警橙）/ ↓ 下行速率（正常绿），
-        /// 实心箭头图标与常见流量监控程序一致；右侧信号柱按质量着色；读取失败时显示叹号+错误文本。</summary>
-        void PaintMini(Graphics g)
+        // ---------------------------------------------------------------- 迷你监控条内容绘制
+        /// <summary>迷你样式内容层：信号柱 + 速度文本。背景圆角由 PaintLayered 已填充。</summary>
+        void PaintMiniContent(Graphics g, int w, int h, Color bgc)
         {
-            g.SmoothingMode = SmoothingMode.AntiAlias;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            int w = ClientSize.Width, h = ClientSize.Height;
-            Color bgc = Parse(cfg.bg);
-            using (var br = new LinearGradientBrush(new Rectangle(0, 0, w, h), Blend(bgc, Color.White, 0.055f), bgc, 90f))
-                g.FillRectangle(br, ClientRectangle);
             if (cfg.clickThrough && cfg.clickThroughBorder)
                 using (var p = Round(new Rectangle(2, 2, w - 5, h - 5), 4))
                 using (var pen = new Pen(Blend(bgc, Color.White, 0.22f), 2))
@@ -722,7 +848,6 @@ namespace HwWidget
                     g.DrawPath(pen, p);
                 }
 
-            // 拖动提示（滚轮调透明度等）优先居中显示，与完整卡片行为一致
             if (!string.IsNullOrEmpty(hint))
             {
                 TextRenderer.DrawText(g, hint, fValue, new Rectangle(0, 0, w, h),
@@ -734,7 +859,6 @@ namespace HwWidget
             Snap s = snap;
             bool has = s != null && s.ok;
             int cy = h / 2;
-            // 读取失败：叹号 + 错误文本，尺寸保持固定
             if (!has && !string.IsNullOrEmpty(err))
             {
                 DrawMiniErr(g, 16, h / 2, Col("bad"));
@@ -746,10 +870,9 @@ namespace HwWidget
                 return;
             }
 
-            // 信号柱：左侧底部对齐，按信号质量着色；无数据时置灰（固定列宽，版式不随格数变化）
             int n = has ? Math.Max(1, s.sigMax) : 5;
             int lit = has ? s.sigBars : 0;
-            Color sc = has ? Col(s.rsrpLevel == "优" || s.rsrpLevel == "良" ? "accent" : s.rsrpLevel == "中" ? "warn" : s.rsrpLevel == "-" ? "fg" : "bad")
+            Color sc = has ? Col(s.rsrpLevel == "\u4f18" || s.rsrpLevel == "\u826f" ? "accent" : s.rsrpLevel == "\u4e2d" ? "warn" : s.rsrpLevel == "-" ? "fg" : "bad")
                            : Blend(bgc, Color.White, 0.18f);
             float bw = Math.Min(3f, 18f / n);
             float bx0 = 10;
@@ -760,10 +883,9 @@ namespace HwWidget
                     g.FillRectangle(b, bx0 + i * (bw + 1), cy + 7 - bh, bw, bh);
             }
 
-            // 单行速度：箭头与文本同色（↑橙 / ↓绿），数值在固定列内右对齐，位数变化不挪版式
             Color up = Col("warn"), dn = Col("accent");
             int lh = Math.Max(fValue.Height, fMono.Height);
-            int aX = 10 + MiniBarColW;               // ↑ 箭头起点（信号柱列右侧）
+            int aX = 10 + MiniBarColW;
             DrawMiniArrow(g, true, up, aX, cy);
             DrawMiniRate(g, has ? Device.HumanRate(s.rateUp) : "-", aX + 14, MiniColW, cy, lh, up);
             DrawMiniArrow(g, false, dn, aX + 14 + MiniColW + 6, cy);
@@ -1318,9 +1440,9 @@ namespace HwWidget
         {
             double a = cfg.alpha + (delta > 0 ? 0.05 : -0.05);
             cfg.alpha = Math.Round(Math.Max(0.25, Math.Min(1.0, a)), 2);
-            Opacity = cfg.alpha;
-            hint = string.Format(L.T("hint.alpha"), (int)Math.Round(cfg.alpha * 100));
-            hintTimer.Stop(); hintTimer.Start();
+            // 不再写 this.Opacity：与 UpdateLayeredWindow 互斥；
+            // 新透明度在下一次 PushLayeredBitmap 中通过 BLENDFUNCTION.SourceConstantAlpha 生效。
+            // 不弹提示：透明度变化本身即时可见，无需额外文字覆盖。
             saveTimer.Stop(); saveTimer.Start();
             Invalidate();
         }
@@ -1368,10 +1490,8 @@ namespace HwWidget
                 case "lock":
                     cfg.locked = !cfg.locked;
                     cfg.Save();
-                    hint = cfg.locked ? L.T("hint.locked") : L.T("hint.unlocked");
-                    hintTimer.Stop(); hintTimer.Start();
+                    // 不弹提示：锁定态由菜单勾选标记体现，无需文字覆盖悬浮窗。
                     RebuildMenu();
-                    Invalidate();
                     break;
                 case "click":
                     cfg.clickThrough = !cfg.clickThrough;
@@ -1557,7 +1677,7 @@ namespace HwWidget
             tray.ContextMenuStrip = menu;
             // WinForms 在首次显示时会按自身 CreateParams 重写扩展样式（不含 WS_EX_TRANSPARENT），
             // 把 OnHandleCreated 里加的穿透位抹掉；延迟到消息循环空档再补应用一次，确保启动后持久生效。
-            BeginInvoke((MethodInvoker)delegate { ApplyClickThrough(); ApplyDwmFrame(); });
+            BeginInvoke((MethodInvoker)delegate { ApplyClickThrough(); ApplyDwmFrame(); PaintLayered(); });
         }
 
         protected override void OnFormClosing(FormClosingEventArgs e)
@@ -1569,13 +1689,11 @@ namespace HwWidget
         protected override void OnResize(EventArgs e)
         {
             base.OnResize(e);
-            using (var p = Round(new Rectangle(0, 0, ClientSize.Width - 1, ClientSize.Height - 1), Rad))
-            {
-                if (Region != null) Region.Dispose();
-                Region = new Region(p);
-            }
-            // 尺寸变化会触发 DWM 重新合成，可能重置描边属性；重绘 Region 后即时补应用
+            // 尺寸变化后确保 Region 保持为空（圆角由 per-pixel alpha 完成），并重新推送分层内容。
+            if (Region != null) { Region.Dispose(); Region = null; }
+            // 尺寸变化会触发 DWM 重新合成，可能重置描边属性；重绘后即时补应用
             ApplyDwmFrame();
+            Invalidate();
         }
     }
 

@@ -16,6 +16,9 @@ namespace HwWidget
     {
         [DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
+        [DllImport("user32.dll")]
+        static extern IntPtr SetProcessDpiAwarenessContext(IntPtr context);
+        static readonly IntPtr DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = new IntPtr(1);
 
         [STAThread]
         static void Main()
@@ -28,7 +31,7 @@ namespace HwWidget
                     MessageBox.Show(L.T("app.running"), L.T("tray.title"));
                     return;
                 }
-                try { SetProcessDPIAware(); } catch { }
+                try { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE); } catch { try { SetProcessDPIAware(); } catch { } }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new WidgetForm());

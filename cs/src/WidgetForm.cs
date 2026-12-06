@@ -142,6 +142,13 @@ namespace HwWidget
             ApplyDwmFrame();
             // 语言实时切换（未保存预览）：重建行（刷新标签文字）并重算标签列宽，避免长译文截断
             if (appliedLang != L.Lang) { Relayout(); return; }
+            if (Mini)
+            {
+                // 迷你条无静态行可改写，但需每秒重推一帧（速率/详情弹窗随时间变化）
+                Invalidate();
+                if (hostsPopup != null && hostsPopup.Visible) CheckHostsHover(PointToClient(Cursor.Position));
+                return;
+            }
             string now = DateTime.Now.ToString("HH:mm:ss");
             foreach (var r in rows)
             {
@@ -631,7 +638,6 @@ namespace HwWidget
         /// <summary>迷你监控条：固定尺寸圆角小窗，速度数值变化不再改变窗口宽度。</summary>
         void RelayoutMini()
         {
-            HideHostsTip();          // 旧卡片的终端悬停提示在迷你样式下无意义
             if (ClientSize.Height != MiniH || ClientSize.Width != MiniW)
             {
                 ClientSize = new Size(MiniW, MiniH);
@@ -639,6 +645,8 @@ namespace HwWidget
                 if (Region != null) { Region.Dispose(); Region = null; }
                 KeepOnScreen();
             }
+            // 采样刷新后鼠标仍停在条上时同步详情弹窗内容（内部随文字变化重建）
+            if (hostsPopup != null && hostsPopup.Visible) CheckHostsHover(PointToClient(Cursor.Position));
         }
 
         /// <summary>样式切换/尺寸变化后把窗口拉回工作区，避免变宽后超出屏幕边缘。</summary>
@@ -1041,10 +1049,21 @@ namespace HwWidget
             }
         }
 
-        // ---------------------------------------------------------------- 终端行悬停提示
+        // ---------------------------------------------------------------- 悬停详情提示
         void CheckHostsHover(Point p)
         {
-            if (Mini || hostsRowIdx < 0 || rowTops == null)
+            if (Mini)
+            {
+                // 迷你条只显速度+信号，鼠标悬浮时弹出整卡详情
+                if (p.Y < 0 || p.Y >= ClientSize.Height || snap == null) { HideHostsTip(); return; }
+                string tip = BuildMiniTooltip();
+                if (string.IsNullOrEmpty(tip)) { HideHostsTip(); return; }
+                if (hostsPopup == null) hostsPopup = new HostsPopup();
+                hostsPopup.ShowContent(tip, MiniTipAnchor(), Parse(cfg.bg), Parse(cfg.fg),
+                                       Blend(Parse(cfg.bg), Color.White, 0.35f), fLabel);
+                return;
+            }
+            if (hostsRowIdx < 0 || rowTops == null)
             {
                 HideHostsTip(); return;
             }
@@ -1094,6 +1113,65 @@ namespace HwWidget
                 sb.AppendLine(meta.ToString());
                 shown++;
             }
+            return sb.ToString().TrimEnd();
+        }
+
+        /// <summary>迷你条详情弹窗的左上角屏幕坐标：优先贴条下方，下方空间不够则改上方。</summary>
+        Point MiniTipAnchor()
+        {
+            Rectangle wa = Screen.FromControl(this).WorkingArea;
+            int estH = Math.Min(Height + 320, wa.Height / 2);   // 粗略估算弹窗高，仅用于决定上/下翻转
+            Point below = PointToScreen(new Point(0, Height + 6));
+            if (below.Y + estH <= wa.Bottom - 4) return below;
+            return PointToScreen(new Point(0, -estH - 6));
+        }
+
+        /// <summary>迷你条悬浮详情：固定给出整卡信息，不受“显示哪些行”配置影响，
+        /// 保证迷你形态下依然能查到全部数据；末段复用终端行 hover 的逐台明细。</summary>
+        string BuildMiniTooltip()
+        {
+            Snap s = snap;
+            bool has = s != null && s.ok;
+            if (!has && !string.IsNullOrEmpty(err)) return Trunc(err, 40);
+            if (!has) return "";
+            var items = new List<Row>
+            {
+                new Row { label = L.T("lbl.status"),  value = s.conn },
+                new Row { label = L.T("lbl.network"), value = ((s.net ?? "-") + " " + L.Carrier(s.carrier)).Trim() },
+                new Row { label = L.T("lbl.model"),   value = Ph(s.model) },
+                new Row { label = L.T("lbl.signal"),  value = Ph(s.rsrp) + " dBm · SINR " + Ph(s.sinr) + " · " + s.rsrpLevel },
+                new Row { label = L.T("lbl.rate"),    value = "↓" + Device.HumanRate(s.rateDown).Replace(" ", "") + "  ↑" + Device.HumanRate(s.rateUp).Replace(" ", "") },
+            };
+            if (s.planLimit > 0)
+                items.Add(new Row { label = L.T("lbl.plan"), value = Device.HumanBytes(s.planUsed, 1).Replace(" ", "") + "/" + (s.planLimitRaw ?? "-") + " · " + s.planPercent.ToString("0.#", CultureInfo.InvariantCulture) + "%" });
+            items.Add(new Row { label = L.T("lbl.traffic"), value = L.T("v.today") + " " + Device.HumanBytes(s.dayUsed, 1).Replace(" ", "") + " · " + L.T("v.month") + " " + Device.HumanBytes(s.monthDown + s.monthUp, 1).Replace(" ", "") });
+            items.Add(new Row { label = L.T("lbl.hosts"),   value = s.hostsActive + " / " + s.hostsTotal });
+            if (!string.IsNullOrEmpty(s.battery) && s.battery != "-")
+                items.Add(new Row { label = L.T("lbl.battery"), value = s.battery + (s.charging ? " " + L.T("v.charging") : "") });
+            if (!string.IsNullOrEmpty(s.msisdn) && s.msisdn != "-")
+                items.Add(new Row { label = L.T("lbl.num"),   value = msisdnRevealed ? s.msisdn : MaskPhone(s.msisdn) });
+            items.Add(new Row { label = L.T("lbl.local"),   value = LocalIp(cfg.host) });
+            items.Add(new Row { label = L.T("lbl.wan"),     value = Ph(s.wanIp) });
+            items.Add(new Row { label = L.T("lbl.v6"),      value = Ph(s.wanIpv6) });
+            if (s.uptime > 0)
+                items.Add(new Row { label = L.T("lbl.uptime"), value = Device.HumanDur(s.uptime) });
+            items.Add(new Row { label = L.T("lbl.sms"),     value = string.Format(L.T("fmt.sms"), s.smsUnread, s.smsInbox) });
+            items.Add(new Row { label = L.T("lbl.clock"),   value = DateTime.Now.ToString("HH:mm:ss") });
+
+            int lw = 0;
+            using (var mg = Graphics.FromHwndInternal(IntPtr.Zero))   // 仅量文字，调用方未必有可用 Graphics
+            {
+                foreach (var r in items)
+                {
+                    int w = TextRenderer.MeasureText(mg, r.label, fLabel).Width;
+                    if (w > lw) lw = w;
+                }
+            }
+            lw += 12;
+            var sb = new StringBuilder();
+            foreach (var r in items)
+                sb.Append(r.label).Append(':').Append(' ', lw - r.label.Length).Append(r.value).AppendLine();
+            if (s.hosts.Count > 0) sb.AppendLine(BuildHostsTooltip());
             return sb.ToString().TrimEnd();
         }
 
@@ -1407,8 +1485,9 @@ namespace HwWidget
         {
             base.OnMouseDoubleClick(e);
             if (e.Button != MouseButtons.Left) return;
-            // 双击终端行 → 弹出全部终端列表；其余位置 → 打开设备管理页。迷你样式不做行命中。
-            if (!Mini && RowKeyAt(e.Y) == "hosts") { HideHostsTip(); ShowHosts(); }
+            // 双击终端行 → 弹出全部终端列表；其余位置 → 打开设备管理页。迷你样式无行概念，整条视为终端区。
+            if (Mini) { ShowHosts(); }
+            else if (RowKeyAt(e.Y) == "hosts") { HideHostsTip(); ShowHosts(); }
             else Do("manage");
         }
 
@@ -1752,6 +1831,20 @@ namespace HwWidget
             TransparencyKey = Color.Fuchsia;
             SetStyle(ControlStyles.AllPaintingInWmPaint | ControlStyles.UserPaint |
                      ControlStyles.OptimizedDoubleBuffer | ControlStyles.SupportsTransparentBackColor, true);
+        }
+
+        /// <summary>详情弹窗只负责展示，必须让鼠标命中测试穿到自己下面的悬浮窗，
+        /// 否则弹窗与条体重叠时抢走 MouseMove / MouseLeave，造成弹窗反复闪隐。</summary>
+        protected override CreateParams CreateParams
+        {
+            get
+            {
+                var cp = base.CreateParams;
+                cp.ExStyle |= 0x00080000;   // WS_EX_LAYERED
+                cp.ExStyle |= 0x00000080;   // WS_EX_TOOLWINDOW：不进 alt-tab
+                cp.ExStyle |= 0x00000020;   // WS_EX_TRANSPARENT：鼠标穿透
+                return cp;
+            }
         }
 
         public void ShowContent(string text, Point screen, Color bg, Color fg, Color border, Font font)

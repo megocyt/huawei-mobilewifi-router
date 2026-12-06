@@ -16,9 +16,12 @@ namespace HwWidget
     {
         [DllImport("user32.dll")]
         static extern bool SetProcessDPIAware();
-        [DllImport("user32.dll")]
-        static extern IntPtr SetProcessDpiAwarenessContext(IntPtr context);
-        static readonly IntPtr DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = new IntPtr(1);
+        [DllImport("user32.dll", SetLastError = true)]
+        static extern bool SetProcessDpiAwarenessContext(IntPtr context);
+        // 真实取值来自 Windows SDK：SYSTEM_AWARE=-2，PER_MONITOR_AWARE_V2=-4。
+        // 传入非法值（如 1）时 API 返回 false 而不抛异常，故必须检查返回值再兜底。
+        static readonly IntPtr DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = new IntPtr(-4);
+        static readonly IntPtr DPI_AWARENESS_CONTEXT_SYSTEM_AWARE = new IntPtr(-2);
 
         [STAThread]
         static void Main()
@@ -31,7 +34,14 @@ namespace HwWidget
                     MessageBox.Show(L.T("app.running"), L.T("tray.title"));
                     return;
                 }
-                try { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE); } catch { try { SetProcessDPIAware(); } catch { } }
+                // 关键：让进程真正 DPI 感知。否则 Win10/11 高缩放下 DWM 会按 96DPI 位图整窗拉伸，悬浮窗发虚。
+                try
+                {
+                    if (!SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) &&
+                        !SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_SYSTEM_AWARE))
+                        SetProcessDPIAware();
+                }
+                catch { try { SetProcessDPIAware(); } catch { } }
                 Application.EnableVisualStyles();
                 Application.SetCompatibleTextRenderingDefault(false);
                 Application.Run(new WidgetForm());

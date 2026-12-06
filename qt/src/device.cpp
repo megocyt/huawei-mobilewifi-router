@@ -324,7 +324,16 @@ QVariantMap parseAnyBody(const QByteArray &body)
     const QByteArray t = body.trimmed();
     if (t.startsWith('[') || t.startsWith('{')) {
         QJsonParseError perr{};
-        const QJsonDocument doc = QJsonDocument::fromJson(t, &perr);
+        QJsonDocument doc = QJsonDocument::fromJson(t, &perr);
+        if (perr.error != QJsonParseError::NoError) {
+            // 设备个别字段（常见为 GBK 编码的终端主机名）含非法 UTF-8 字节，
+            // QJsonDocument 严格校验会整篇拒绝（"invalid UTF8 string"），导致终端列表、
+            // 短信列表全空。CS 版 JavaScriptSerializer 对此宽松，故只 Qt 复现。
+            // 这里把非法序列经 QString::fromUtf8 替换为 U+FFFD 再编码回合法 UTF-8 重试，
+            // 保住整体结构与其它字段（对齐 JS 解析器的宽松行为）。
+            const QByteArray san = QString::fromUtf8(t).toUtf8();
+            doc = QJsonDocument::fromJson(san, &perr);
+        }
         if (perr.error == QJsonParseError::NoError) {
             if (doc.isArray()) {
                 QVariantMap wrap;
@@ -450,11 +459,40 @@ Device::Reply Device::request(const QString &path, const QByteArray &xmlBody, bo
     QByteArray resp;
     QElapsedTimer timer;
     timer.start();
+    // 设备对多数接口回 Connection: Keep-Alive 且带 Content-Length，收完 body 也不
+    // 主动关连接。若只等“连接关闭”会空耗满 15s，一次采样十几条接口拖成数分钟，
+    // 轮询彻底跟不上——真机上悬浮窗表现为“拿不到信息”。这里按 Content-Length /
+    // 分块终止标记判断 body 是否收齐，齐了立即返回（对齐 HttpWebRequest 行为）。
+    auto bodyComplete = [&resp](int &hdrEndOut) -> bool {
+        const int he = resp.indexOf("\r\n\r\n");
+        if (he < 0)
+            return false;
+        hdrEndOut = he;
+        const QByteArray head = resp.left(he).toLower();
+        const QByteArray body = resp.mid(he + 4);
+        if (head.contains("chunked"))
+            return body.endsWith("\r\n0\r\n\r\n") || body == QByteArray("0\r\n\r\n");
+        const int cli = head.indexOf("content-length:");
+        if (cli >= 0) {
+            int e = head.indexOf("\r\n", cli);
+            if (e < 0)
+                e = head.size();
+            bool ok = false;
+            const qint64 cl =
+                head.mid(cli + 15, e - (cli + 15)).trimmed().toLongLong(&ok);
+            if (ok)
+                return body.size() >= cl;
+        }
+        return false;   // 既无长度也非分块 → 只能等连接关闭或超时
+    };
     while (timer.elapsed() < 15000) {
+        int he = -1;
+        if (bodyComplete(he))
+            break;
         if (sock->bytesAvailable() == 0) {
             if (sock->state() == QAbstractSocket::UnconnectedState)
                 break;
-            sock->waitForReadyRead(300);
+            sock->waitForReadyRead(200);
         }
         const QByteArray chunk = sock->readAll();
         if (!chunk.isEmpty())
@@ -539,10 +577,38 @@ QVariantMap Device::post(const QString &path, const QVariantMap &body)
 
 QVariantMap Device::postInner(const QString &path, const QVariantMap &body, bool retry)
 {
+    return postXml(path, QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?><request>")
+                            + mapToXml(body) + QStringLiteral("</request>"), retry);
+}
+
+// 设备少数接口（典型如 sms-list-phone）对 XML 子元素顺序敏感：必须按插入顺序
+// phone→pageindex→readcount 发送。普通 post() 传 QVariantMap（=QMap）会按字母序
+// 把键重排为 pageindex→phone→readcount，真机因此回 100005，而 CS 版 Dictionary
+// 保持插入序故正常。此路径显式保序，复刻 CS ToXml 行为。fields 支持 QVariantList
+// 值（同名多元素，如 Index 列表）。
+QVariantMap Device::postOrdered(const QString &path, const QVector<QPair<QString, QVariant>> &fields)
+{
+    QString inner;
+    for (const auto &f : fields) {
+        const QString &k = f.first;
+        const QVariant &v = f.second;
+        if (v.typeId() == QMetaType::QVariantList) {
+            for (const QVariant &o : v.toList())
+                inner += QLatin1Char('<') + k + QLatin1Char('>') + valueToXml(o)
+                         + QLatin1String("</") + k + QLatin1Char('>');
+        } else {
+            inner += QLatin1Char('<') + k + QLatin1Char('>') + valueToXml(v)
+                     + QLatin1String("</") + k + QLatin1Char('>');
+        }
+    }
+    return postXml(path, QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?><request>")
+                              + inner + QStringLiteral("</request>"), true);
+}
+
+QVariantMap Device::postXml(const QString &path, const QString &xml, bool retry)
+{
     if (token.isEmpty() && !refreshToken())
         return errMap(Lang::t(QStringLiteral("err.csrf")));
-    const QString xml = QStringLiteral("<?xml version=\"1.0\" encoding=\"UTF-8\"?><request>")
-                        + mapToXml(body) + QStringLiteral("</request>");
     const Reply r = request(path, xml.toUtf8(), true, true);
     token.clear();   // 一次性，用完即废
     QVariantMap d = parseAnyBody(r.body);
@@ -551,7 +617,7 @@ QVariantMap Device::postInner(const QString &path, const QVariantMap &body, bool
         return d;
     if (retry && (code == QLatin1String("100006") || code == QLatin1String("100003"))) {
         refreshToken();
-        return postInner(path, body, false);
+        return postXml(path, xml, false);
     }
     if (sessionDead().contains(code))
         loggedIn = false;
@@ -885,22 +951,22 @@ QVector<SmsItem> Device::smsAll(QString *error)
         return list;
     }
 
-    // 1) 枚举全部会话号码
+    // 1) 枚举全部会话号码：sms-list-contact 每个号码只回最新一条（会话视图），
+    //    这里仅取其号码集合；逐条短信由第二步取得。对齐 CS 版 Device.SmsAll。
     QStringList phones;
     QSet<QString> phoneSeen;
     for (int cp = 1; cp <= 40; ++cp) {
-        QVariantMap body;
-        body.insert(QStringLiteral("pageindex"), cp);
-        body.insert(QStringLiteral("readcount"), 20);
-        const QVariantMap r = post(QStringLiteral("/api/sms/sms-list-contact"), body);
+        QVector<QPair<QString, QVariant>> f;
+        f.append(qMakePair(QStringLiteral("pageindex"), QVariant(cp)));
+        f.append(qMakePair(QStringLiteral("readcount"), QVariant(20)));
+        const QVariantMap r = postOrdered(QStringLiteral("/api/sms/sms-list-contact"), f);
         if (!failText(r).isEmpty())
             break;
         const QVariantList arr = listv(sub(r, QStringLiteral("messages")), QStringLiteral("message"));
         if (arr.isEmpty())
             break;
         for (const QVariant &o : arr) {
-            const QVariantMap m = o.toMap();
-            const QString ph = strv(m, QStringLiteral("phone"));
+            const QString ph = strv(o.toMap(), QStringLiteral("phone"));
             if (!ph.isEmpty() && !phoneSeen.contains(ph)) {
                 phoneSeen.insert(ph);
                 phones.append(ph);
@@ -910,15 +976,18 @@ QVector<SmsItem> Device::smsAll(QString *error)
             break;
     }
 
-    // 2) 逐个号码取其会话内全部短信，按 index 去重
+    // 2) 逐个号码取其会话内全部短信，按 index 去重（设备分页有重叠、末页不足整页），
+    //    最后按日期倒序合并成逐条列表（不折叠为会话）。sms-list-phone 对 XML 子元素
+    //    顺序敏感，必须 phone→pageindex→readcount 顺序，故用 postOrdered（普通 post 走
+    //    QMap 会把键按字母序重排成 pageindex→phone→readcount，真机因此回 100005）。
     QSet<QString> idxSeen;
     for (const QString &ph : phones) {
         for (int tp = 1; tp <= 40; ++tp) {
-            QVariantMap body;
-            body.insert(QStringLiteral("phone"), ph);
-            body.insert(QStringLiteral("pageindex"), tp);
-            body.insert(QStringLiteral("readcount"), 20);
-            const QVariantMap r = post(QStringLiteral("/api/sms/sms-list-phone"), body);
+            QVector<QPair<QString, QVariant>> f;
+            f.append(qMakePair(QStringLiteral("phone"), QVariant(ph)));
+            f.append(qMakePair(QStringLiteral("pageindex"), QVariant(tp)));
+            f.append(qMakePair(QStringLiteral("readcount"), QVariant(20)));
+            const QVariantMap r = postOrdered(QStringLiteral("/api/sms/sms-list-phone"), f);
             if (!failText(r).isEmpty())
                 break;
             const QVariantList arr = listv(sub(r, QStringLiteral("messages")), QStringLiteral("message"));

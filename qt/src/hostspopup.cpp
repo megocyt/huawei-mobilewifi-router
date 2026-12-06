@@ -65,5 +65,5 @@ void HostsPopup::paintEvent(QPaintEvent *)
     p.setFont(font_);
     p.setPen(QColor(30, 30, 30));
     p.drawText(QRect(12, 10, width() - 24, height() - 20),
-               Qt::AlignLeft | Qt::AlignTop | Qt::TextWordWrap, content_);
+               Qt::AlignLeft | Qt::AlignTop, content_);
 }

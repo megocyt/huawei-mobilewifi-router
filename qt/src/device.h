@@ -2,6 +2,7 @@
 #include <QByteArray>
 #include <QMap>
 #include <QMutex>
+#include <QPair>
 #include <QString>
 #include <QStringList>
 #include <QVariantMap>
@@ -99,6 +100,8 @@ private:
     QVariantMap get(const QString &path);
     QVariantMap post(const QString &path, const QVariantMap &body);
     QVariantMap postInner(const QString &path, const QVariantMap &body, bool retry);
+    QVariantMap postXml(const QString &path, const QString &xml, bool retry);
+    QVariantMap postOrdered(const QString &path, const QVector<QPair<QString, QVariant>> &fields);
     bool refreshToken();
     bool tryScramLogin(QString *code, QString *why);
     void block(const QString &why, const QString &code);

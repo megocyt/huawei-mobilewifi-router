@@ -809,15 +809,13 @@ QString WidgetWindow::buildHostsTooltip() const
               + (h.name.isEmpty() ? QStringLiteral("-") : h.name);
         if (!h.ip.isEmpty())
             sb += QStringLiteral("  ") + h.ip;
-        sb += QLatin1Char('\n');
-        QString meta = QStringLiteral("   ");
         if (!h.mac.isEmpty())
-            meta += h.mac;
+            sb += QStringLiteral("  ") + h.mac;
         if (!h.brand.isEmpty())
-            meta += QStringLiteral("  ") + h.brand;
+            sb += QStringLiteral("  ") + h.brand;
         if (!h.band.isEmpty())
-            meta += QStringLiteral("  ") + h.band;
-        sb += meta + QLatin1Char('\n');
+            sb += QStringLiteral("  ") + h.band;
+        sb += QLatin1Char('\n');
         ++shown;
     }
     while (sb.endsWith(QLatin1Char('\n')))
@@ -1012,15 +1010,17 @@ void WidgetWindow::mouseReleaseEvent(QMouseEvent *e)
         dragging_ = false;
         savePos();
     }
-    if (!moved_ && e->button() == Qt::LeftButton && pressRow_ == QLatin1String("sms"))
-        showSms();
+    // 统一交互：弹窗均由双击触发（见 mouseDoubleClickEvent），单击不再打开短信窗。
 }
 
 void WidgetWindow::mouseDoubleClickEvent(QMouseEvent *e)
 {
     if (e->button() != Qt::LeftButton)
         return;
-    if (cfg_.style != QLatin1String("mini") && rowKeyAt(e->pos().y()) == QLatin1String("hosts")) {
+    const QString key = cfg_.style != QLatin1String("mini") ? rowKeyAt(e->pos().y()) : QString();
+    if (key == QLatin1String("sms")) {
+        showSms();
+    } else if (key == QLatin1String("hosts")) {
         hideHostsTip();
         showHosts();
     } else {
